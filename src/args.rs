@@ -746,9 +746,9 @@ fn take_value(
         return Ok(value.to_string());
     }
     let next = index + 1;
-    if next >= argv.len() {
+    if next >= argv.len() || (argv[next].starts_with('-') && argv[next] != "-") {
         return Err(AppError::usage(format!(
-            "Option '{flag} <value>' argument missing."
+            "Option '{flag} <value>' argument missing. Use {flag}=<value> for a leading hyphen."
         )));
     }
     *consumed = 2;
@@ -874,6 +874,7 @@ QUERY
   Natural language, or X search syntax such as:
     from:xai "Grok 4.7" min_likes:50 -is:retweet
   The backend turns it into one or more X searches.
+  Attach option values that begin with a hyphen, as in --cache-dir=-folder.
 
 OUTPUT
   Default      Compact Markdown (stable headings + key=value metadata)
@@ -903,10 +904,10 @@ FILTERS
       --videos                   Let the model watch videos inside posts
 
 LEDGER
-      --ledger <on|off>          Record successful runs (default on)
+      --ledger <on|off>          Record searches, hits and usage on failures (default on)
       --ledger-dir <path>        Ledger directory (also XAVIER_LEDGER_DIR)
       --ledger-query             Store query text; default stores only a hash
-      --budget-usd <amount>      Refuse to run when window spend would exceed it (exit 4)
+      --budget-usd <amount>      Refuse unknown or over-budget spend (exit 4)
       --budget-window <duration> Budget window: 30d, 12h, 2w (default 30d)
       --budget-multiplier <n>    Soft preflight estimate multiplier (default 3)
 

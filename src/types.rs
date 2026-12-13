@@ -19,7 +19,8 @@ pub struct Post {
     pub date: Option<String>,
     /// Verbatim excerpt, whitespace-collapsed.
     pub excerpt: String,
-    /// True when the post URL appeared in the X Search citations.
+    /// True when the status ID matches an X Search citation. This check
+    /// does not establish authorship, date, or excerpt accuracy.
     pub verified: bool,
 }
 

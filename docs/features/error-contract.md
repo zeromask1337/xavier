@@ -10,12 +10,15 @@ retry without parsing English stderr.
 - Add `ErrorCode` to `AppError` with a stable string form:
   `usage`, `missing_api_key`, `auth`, `forbidden`, `not_found`, `rate_limited`,
   `server`, `timeout`, `network`, `invalid_response`, `incomplete`, `placeholder`,
-  `budget_exceeded`, `empty`.
+  `budget_exceeded`, `ledger`, `empty`.
 - Add `retryable: bool` and optional `http_status` to errors.
 - `--json-errors` emits one JSON object to stderr:
   `{"error":{"code":"rate_limited","message":"...","hint":"...","retryable":true,"http_status":429}}`
-- Preserve existing exit codes: `0` success, `1` runtime, `2` usage. Reserve `4` for
-  budget (ledger PR).
+- Preserve exit codes of `0` for success, `1` for runtime errors, `2` for usage,
+  and `4` for budget refusals, including unknown costs in the active window.
+- A stalled response body is a retryable `timeout`. An explicit failed response
+  is a retryable `server` error, even when it also contains an error object.
+- A `ledger` error is non-retryable because a charge may already have occurred.
 - Add `schema_version: 1` to JSON and the JSONL result line.
 - `xavier capabilities --json`: name, version, schema version, commands, flags,
   defaults, limits, output formats, environment variables.

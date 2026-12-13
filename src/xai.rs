@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -11,9 +12,8 @@ use crate::errors::{AppError, ErrorCode, Result};
 use crate::types::{CostSource, Meta, Post, SCHEMA_VERSION, SearchCall, SearchResult, Usage};
 
 pub const API_BASE: &str = "https://api.x.ai/v1";
-/// Bump when the system prompt or structured result schema changes so cached
-/// results are not reused across incompatible prompts.
-pub const PROMPT_VERSION: u32 = 1;
+/// Invalidate cached results when the prompt, schema or local validation changes.
+pub const PROMPT_VERSION: u32 = 2;
 const TICKS_PER_USD: f64 = 10_000_000_000.0;
 
 const SYSTEM_PROMPT: &str = r#"You are xavier, a search engine for X (Twitter) posts.
@@ -53,11 +53,10 @@ pub fn summarize_raw(data: &Value, fallback_model: &str) -> RawSummary {
     let empty = Map::new();
     let root = data.as_object().unwrap_or(&empty);
     let mut warnings = Vec::new();
-    let usage = extract_usage(root, fallback_model, &mut warnings);
+    let model = as_string(root.get("model")).unwrap_or(fallback_model);
+    let usage = extract_usage(root, model, &mut warnings);
     RawSummary {
-        model: as_string(root.get("model"))
-            .unwrap_or(fallback_model)
-            .to_string(),
+        model: model.to_string(),
         cost_usd: usage.cost_usd,
         cost_source: usage.cost_source,
         posts_fetched: usage.x_posts_fetched,
@@ -233,6 +232,19 @@ pub fn request_x_posts(
     base_url_override: Option<&str>,
 ) -> Result<RawResponse> {
     let base_url = resolve_base_url(base_url_override);
+    let (response, error) = request_with_status(options, api_key, &base_url)?;
+    match error {
+        Some(error) => Err(error),
+        None => Ok(response),
+    }
+}
+
+/// Keep JSON error bodies available for accounting when they contain usage.
+pub(crate) fn request_with_status(
+    options: &Options,
+    api_key: &str,
+    base_url: &str,
+) -> Result<(RawResponse, Option<AppError>)> {
     let url = format!("{base_url}/responses");
     let body = serde_json::to_string(&build_request_body(options))
         .map_err(|error| AppError::runtime(format!("Could not serialize request: {error}")))?;
@@ -248,18 +260,8 @@ pub fn request_x_posts(
         .set("Authorization", &format!("Bearer {api_key}"))
         .send_string(&body);
 
-    let (status, text) = match response {
-        Ok(response) => {
-            let status = response.status();
-            let text = response.into_string().map_err(|error| {
-                AppError::runtime(format!("Could not read xAI response: {error}"))
-            })?;
-            (status, text)
-        }
-        Err(ureq::Error::Status(status, response)) => {
-            let text = response.into_string().unwrap_or_default();
-            (status, text)
-        }
+    let response = match response {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
         Err(ureq::Error::Transport(transport)) => {
             let message = transport.to_string();
             let elapsed_ms = elapsed_millis(&started);
@@ -267,12 +269,7 @@ pub fn request_x_posts(
                 || message.to_ascii_lowercase().contains("timed out")
                 || message.to_ascii_lowercase().contains("timeout");
             if timed_out {
-                let seconds = (options.timeout_ms as f64 / 1000.0).round() as u64;
-                return Err(AppError::new(
-                    ErrorCode::Timeout,
-                    format!("Request timed out after {seconds}s."),
-                )
-                .with_hint("Raise --timeout or narrow the search."));
+                return Err(timeout_error(options.timeout_ms));
             }
             return Err(AppError::new(
                 ErrorCode::Network,
@@ -281,6 +278,10 @@ pub fn request_x_posts(
             .with_hint(format!("Check network access to {base_url}.")));
         }
     };
+    let status = response.status();
+    let text = response
+        .into_string()
+        .map_err(|error| body_read_error(error, status, options.timeout_ms))?;
 
     let data: Value = match serde_json::from_str(&text) {
         Ok(data) => data,
@@ -302,29 +303,47 @@ pub fn request_x_posts(
         }
     };
 
-    if !(200..300).contains(&status) {
-        return Err(api_error(status, Some(&data), &text));
-    }
-
+    let error = (!(200..300).contains(&status)).then(|| api_error(status, Some(&data), &text));
     let elapsed_ms = elapsed_millis(&started);
-    Ok(RawResponse {
-        raw: data,
-        elapsed_ms,
-    })
+    Ok((
+        RawResponse {
+            raw: data,
+            elapsed_ms,
+        },
+        error,
+    ))
+}
+
+fn timeout_error(timeout_ms: u64) -> AppError {
+    AppError::new(
+        ErrorCode::Timeout,
+        format!("Request timed out after {}s.", timeout_ms / 1000),
+    )
+    .with_hint("Raise --timeout or narrow the search.")
+}
+
+fn body_read_error(error: io::Error, status: u16, timeout_ms: u64) -> AppError {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        return timeout_error(timeout_ms).with_http_status(status);
+    }
+    if !(200..300).contains(&status) {
+        return api_error(status, None, "");
+    }
+    let code = match error.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted => ErrorCode::Network,
+        _ => ErrorCode::InvalidResponse,
+    };
+    AppError::new(code, format!("Could not read xAI response: {error}")).with_http_status(status)
 }
 
 pub fn build_result(data: &Value, options: &Options, elapsed_ms: u64) -> Result<SearchResult> {
     let empty = Map::new();
     let root = data.as_object().unwrap_or(&empty);
-
-    if let Some(error) = root.get("error")
-        && !error.is_null()
-    {
-        return Err(AppError::runtime(format!(
-            "xAI API error: {}",
-            error_message(Some(error)).unwrap_or_else(|| "null".to_string())
-        )));
-    }
 
     match as_string(root.get("status")) {
         Some("incomplete") => {
@@ -340,10 +359,17 @@ pub fn build_result(data: &Value, options: &Options, elapsed_ms: u64) -> Result<
             .with_hint("Raise --max-turns, narrow the query, or retry."));
         }
         Some("failed") => {
-            return Err(AppError::new(ErrorCode::Server, "xAI response failed.")
+            let message = error_message(root.get("error"))
+                .map(|detail| format!("xAI response failed: {detail}"))
+                .unwrap_or_else(|| "xAI response failed.".to_string());
+            return Err(AppError::new(ErrorCode::Server, message)
                 .with_hint("Retry, or use --raw to inspect the payload."));
         }
         _ => {}
+    }
+
+    if let Some(message) = error_message(root.get("error")) {
+        return Err(AppError::runtime(format!("xAI API error: {message}")));
     }
 
     let Some(output_text) = extract_output_text(root) else {
@@ -353,32 +379,41 @@ pub fn build_result(data: &Value, options: &Options, elapsed_ms: u64) -> Result<
         ));
     };
 
-    let Some(parsed_value) = parse_json_text(&output_text) else {
+    let Some(parsed_value) = parse_json_text(output_text) else {
         return Err(AppError::runtime_with_hint(
             "Could not parse the structured result from xAI.",
             "Retry with a narrower query, or use --raw to inspect the payload.",
         ));
     };
 
-    let Some(parsed) = parsed_value.as_object() else {
-        return Err(AppError::runtime_with_hint(
-            "Could not parse the structured result from xAI.",
-            "Retry with a narrower query, or use --raw to inspect the payload.",
+    let (Some(summary), Some(items)) = (
+        parsed_value.get("summary").and_then(Value::as_str),
+        parsed_value.get("posts").and_then(Value::as_array),
+    ) else {
+        return Err(AppError::runtime(
+            "Expected a string summary and an array of posts from xAI.",
         ));
     };
 
-    let summary = as_string(parsed.get("summary"))
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let summary = summary.trim().to_string();
     let mut warnings: Vec<String> = Vec::new();
 
-    let mut posts = dedupe_posts(
-        as_array(parsed.get("posts"))
-            .iter()
-            .filter_map(parse_post)
-            .collect(),
-    );
+    let mut posts: Vec<Post> = items.iter().filter_map(parse_post).collect();
+    if !items.is_empty() && posts.is_empty() {
+        return Err(AppError::runtime(
+            "No valid post URLs in the returned posts.",
+        ));
+    }
+    let before = posts.len();
+    posts.retain(|post| matches_filters(post, options));
+    if before > posts.len() {
+        warnings.push(format!(
+            "Dropped {} post(s) that could not satisfy the requested authors or dates.",
+            before - posts.len()
+        ));
+    }
+    let mut seen = HashSet::new();
+    posts.retain(|post| seen.insert(post.id.clone()));
 
     let cited_ids = collect_citation_ids(root);
     if !posts.is_empty() {
@@ -404,7 +439,8 @@ pub fn build_result(data: &Value, options: &Options, elapsed_ms: u64) -> Result<
         warnings.push(format!("Truncated to {} posts.", options.limit));
     }
 
-    let usage = extract_usage(root, &options.model, &mut warnings);
+    let model = as_string(root.get("model")).unwrap_or(&options.model);
+    let usage = extract_usage(root, model, &mut warnings);
     let searches = collect_searches(root);
 
     let normalized_summary = summary.trim().to_ascii_lowercase();
@@ -427,9 +463,7 @@ pub fn build_result(data: &Value, options: &Options, elapsed_ms: u64) -> Result<
     }
 
     let response_id = as_string(root.get("id")).map(str::to_string);
-    let model = as_string(root.get("model"))
-        .unwrap_or(&options.model)
-        .to_string();
+    let model = model.to_string();
     let created_at = unix_to_iso(as_number(root.get("created_at")))
         .unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
 
@@ -464,8 +498,8 @@ pub fn build_result(data: &Value, options: &Options, elapsed_ms: u64) -> Result<
     })
 }
 
-fn extract_output_text(root: &Map<String, Value>) -> Option<String> {
-    let mut text: Option<String> = None;
+fn extract_output_text(root: &Map<String, Value>) -> Option<&str> {
+    let mut text = None;
     for item in as_array(root.get("output")) {
         let Some(message) = item.as_object() else {
             continue;
@@ -483,7 +517,7 @@ fn extract_output_text(root: &Map<String, Value>) -> Option<String> {
             if let Some(candidate) = as_string(block.get("text"))
                 && !candidate.trim().is_empty()
             {
-                text = Some(candidate.to_string());
+                text = Some(candidate);
             }
         }
     }
@@ -595,14 +629,13 @@ fn parse_post(value: &Value) -> Option<Post> {
         .unwrap_or("")
         .trim()
         .trim_start_matches('@');
-    let author = if crate::args::is_valid_handle(raw_author) {
-        raw_author.to_string()
-    } else {
-        canonical
-            .handle
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string())
-    };
+    let author = canonical.handle.unwrap_or_else(|| {
+        if crate::args::is_valid_handle(raw_author) {
+            raw_author.to_string()
+        } else {
+            "unknown".to_string()
+        }
+    });
 
     let date = as_string(item.get("date"))
         .filter(|date| is_valid_date_string(date))
@@ -619,15 +652,19 @@ fn parse_post(value: &Value) -> Option<Post> {
     })
 }
 
-fn dedupe_posts(posts: Vec<Post>) -> Vec<Post> {
-    let mut seen = HashSet::new();
-    let mut output = Vec::new();
-    for post in posts {
-        if seen.insert(post.id.clone()) {
-            output.push(post);
-        }
+fn matches_filters(post: &Post, options: &Options) -> bool {
+    let same_author = |handle: &String| post.author.eq_ignore_ascii_case(handle);
+    if (!options.handles.is_empty() && !options.handles.iter().any(same_author))
+        || options.exclude_handles.iter().any(same_author)
+    {
+        return false;
     }
-    output
+    // Unknown dates cannot establish membership in a bounded UTC date range.
+    let Some(date) = &post.date else {
+        return options.from.is_none() && options.to.is_none();
+    };
+    options.from.as_ref().is_none_or(|from| date >= from)
+        && options.to.as_ref().is_none_or(|to| date <= to)
 }
 
 fn collect_citation_ids(root: &Map<String, Value>) -> HashSet<String> {
@@ -730,34 +767,39 @@ fn extract_usage(root: &Map<String, Value>, model: &str, warnings: &mut Vec<Stri
         .and_then(|usage| usage.get("server_side_tool_usage_details"))
         .and_then(Value::as_object);
 
-    let input = as_i64(usage.and_then(|usage| usage.get("input_tokens")));
-    let cached = as_i64(input_details.and_then(|details| details.get("cached_tokens")));
-    let output = as_i64(usage.and_then(|usage| usage.get("output_tokens")));
-    let reasoning = as_i64(output_details.and_then(|details| details.get("reasoning_tokens")));
-    let total = usage
-        .and_then(|usage| usage.get("total_tokens"))
-        .and_then(|value| as_number(Some(value)))
-        .map(|value| value as i64)
-        .unwrap_or(input + output);
-    let x_calls = as_i64(tools.and_then(|tools| tools.get("x_search_calls")));
-    let x_posts = as_i64(tools.and_then(|tools| tools.get("x_posts_fetched")));
-    let x_users = as_i64(tools.and_then(|tools| tools.get("x_users_fetched")));
+    let input = count(usage, "input_tokens");
+    let cached = count(input_details, "cached_tokens").unwrap_or_default();
+    let output = count(usage, "output_tokens");
+    let reasoning = count(output_details, "reasoning_tokens").unwrap_or_default();
+    let x_calls = count(tools, "x_search_calls").unwrap_or_default();
+    let x_posts = count(tools, "x_posts_fetched");
+    let x_users = count(tools, "x_users_fetched");
+    let can_estimate = [input, output, x_posts, x_users]
+        .iter()
+        .any(Option::is_some);
+    let input = input.unwrap_or_default();
+    let output = output.unwrap_or_default();
+    let x_posts = x_posts.unwrap_or_default();
+    let x_users = x_users.unwrap_or_default();
+    let total = count(usage, "total_tokens").unwrap_or_else(|| input.saturating_add(output));
 
     let ticks = as_number(usage.and_then(|usage| usage.get("cost_in_usd_ticks")));
     let mut cost_usd = None;
     let mut cost_source = None;
 
-    if let Some(ticks) = ticks {
+    if let Some(ticks) = ticks.filter(|ticks| *ticks >= 0.0) {
         cost_usd = Some(round_usd(ticks / TICKS_PER_USD));
         cost_source = Some(CostSource::Api);
-    } else if let Some(estimate) = estimate_cost(&CostInput {
-        model,
-        input,
-        cached,
-        output,
-        x_posts,
-        x_users,
-    }) {
+    } else if can_estimate
+        && let Some(estimate) = estimate_cost(&CostInput {
+            model,
+            input,
+            cached,
+            output,
+            x_posts,
+            x_users,
+        })
+    {
         cost_usd = Some(estimate);
         cost_source = Some(CostSource::Estimated);
         warnings.push("xAI did not return an exact cost; cost_usd is an estimate.".to_string());
@@ -861,8 +903,10 @@ fn as_number(value: Option<&Value>) -> Option<f64> {
     None
 }
 
-fn as_i64(value: Option<&Value>) -> i64 {
-    as_number(value).unwrap_or(0.0) as i64
+fn count(object: Option<&Map<String, Value>>, key: &str) -> Option<i64> {
+    as_number(object?.get(key))
+        .filter(|n| *n >= 0.0)
+        .map(|n| n as i64)
 }
 
 fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1091,6 +1135,29 @@ mod tests {
     }
 
     #[test]
+    fn estimates_only_with_usage_data_and_prices_the_reported_model() {
+        for data in [
+            json!({}),
+            json!({"usage":{}}),
+            json!({"usage":{"cost_in_usd_ticks":-1, "input_tokens":-1}}),
+        ] {
+            let summary = summarize_raw(&data, "grok-4.7");
+            assert_eq!(summary.cost_usd, None);
+            assert_eq!(summary.cost_source, None);
+        }
+        let mut data = fixture();
+        data["usage"] = json!({"input_tokens":1000, "output_tokens":200});
+        let opts = Options {
+            model: "unpriced".into(),
+            ..options()
+        };
+        let usage = build_result(&data, &opts, 0).unwrap().meta.usage;
+        assert_eq!(usage.cost_source, Some(CostSource::Estimated));
+        assert_eq!(usage.cost_usd, Some(0.0032));
+        assert_eq!(summarize_raw(&data, &opts.model).cost_usd, usage.cost_usd);
+    }
+
+    #[test]
     fn keeps_posts_but_flags_them_when_no_citations_are_returned() {
         let mut data = fixture();
         data["output"][2]["content"][0]
@@ -1145,6 +1212,61 @@ mod tests {
     }
 
     #[test]
+    fn requires_a_string_summary_and_an_array_of_posts() {
+        for raw in [
+            json!({"summary":"ok","posts":{}}),
+            json!({"summary":"ok"}),
+            json!({"summary":false,"posts":[]}),
+            json!({"posts":[]}),
+        ] {
+            let mut data = fixture();
+            data["output"][2]["content"][0]["text"] = json!(raw.to_string());
+            assert_eq!(
+                build_result(&data, &options(), 0).unwrap_err().code(),
+                ErrorCode::InvalidResponse
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_authors_and_inclusive_dates_before_truncating() {
+        let mut opts = options();
+        opts.handles = vec!["BOB".into()];
+        opts.limit = 1;
+        let result = build_result(&fixture(), &opts, 0).unwrap();
+        assert_eq!(result.posts[0].author, "bob");
+        opts.handles.clear();
+        opts.exclude_handles = vec!["Alice".into()];
+        assert_eq!(
+            build_result(&fixture(), &opts, 0).unwrap().posts[0].author,
+            "bob"
+        );
+        opts.exclude_handles.clear();
+        opts.from = Some("2026-10-24".into());
+        opts.to = opts.from.clone();
+        opts.limit = 10;
+        let result = build_result(&fixture(), &opts, 0).unwrap();
+        assert_eq!(result.posts.len(), 1);
+        assert_eq!(result.posts[0].author, "alice");
+        opts.from = Some("2026-10-25".into());
+        opts.to = None;
+        assert!(build_result(&fixture(), &opts, 0).unwrap().posts.is_empty());
+        opts.from = None;
+        opts.to = Some("2026-10-23".into());
+        assert!(build_result(&fixture(), &opts, 0).unwrap().posts.is_empty());
+    }
+
+    #[test]
+    fn concrete_url_handles_take_precedence_over_generated_authors() {
+        let post =
+            parse_post(&json!({"url":"https://x.com/alice/status/111", "author":"bob"})).unwrap();
+        assert_eq!(post.author, "alice");
+        let bare =
+            parse_post(&json!({"url":"https://x.com/i/status/111", "author":"bob"})).unwrap();
+        assert_eq!(bare.author, "bob");
+    }
+
+    #[test]
     fn rejects_responses_without_a_final_message() {
         let error = build_result(&json!({ "output": [] }), &options(), 0).unwrap_err();
         assert!(error.message().contains("no final message"));
@@ -1189,6 +1311,11 @@ mod tests {
         let error = build_result(&data, &options(), 0).unwrap_err();
         assert_eq!(error.code(), ErrorCode::Server);
         assert!(error.retryable());
+        data["error"] = json!({"message":"backend unavailable"});
+        let error = build_result(&data, &options(), 0).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Server);
+        assert!(error.retryable());
+        assert!(error.message().contains("backend unavailable"));
     }
 
     #[test]

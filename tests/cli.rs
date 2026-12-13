@@ -4,7 +4,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -23,9 +23,13 @@ struct TestServer {
     addr: SocketAddr,
     ledger_dir: PathBuf,
     requests: Arc<Mutex<Vec<RequestRecord>>>,
+    gate: ResponseGate,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
+
+// Pause one response after the headers. Other requests can still complete.
+type ResponseGate = Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
 
 fn unique_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -46,6 +50,8 @@ impl TestServer {
             .expect("nonblocking listener");
         let addr = listener.local_addr().expect("server address");
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let gate = ResponseGate::default();
+        let thread_gate = Arc::clone(&gate);
         let stop = Arc::new(AtomicBool::new(false));
 
         let mut stub: Value = serde_json::from_str(FIXTURE).expect("fixture");
@@ -65,11 +71,12 @@ impl TestServer {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let requests = Arc::clone(&thread_requests);
+                        let gate = Arc::clone(&thread_gate);
                         let fixture = Arc::clone(&fixture);
                         let stub = Arc::clone(&stub);
                         let empty = Arc::clone(&empty);
                         thread::spawn(move || {
-                            let _ = handle_connection(stream, requests, fixture, stub, empty);
+                            let _ = handle_connection(stream, requests, fixture, stub, empty, gate);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -84,6 +91,7 @@ impl TestServer {
             addr,
             ledger_dir: unique_dir("server"),
             requests,
+            gate,
             stop,
             handle: Some(handle),
         }
@@ -95,6 +103,13 @@ impl TestServer {
 
     fn requests(&self) -> Vec<RequestRecord> {
         self.requests.lock().expect("request lock").clone()
+    }
+
+    fn hold_response(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started, wait) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        *self.gate.lock().unwrap() = Some((started, paused));
+        (wait, resume)
     }
 }
 
@@ -114,6 +129,7 @@ fn handle_connection(
     fixture: Arc<String>,
     stub: Arc<String>,
     empty: Arc<String>,
+    gate: ResponseGate,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -177,6 +193,31 @@ fn handle_connection(
         "/v1/responses" => (200, "application/json", fixture.as_str()),
         "/v1/stub/responses" => (200, "application/json", stub.as_str()),
         "/v1/empty/responses" => (200, "application/json", empty.as_str()),
+        "/v1/incomplete/responses" => (
+            200,
+            "application/json",
+            r#"{"status":"incomplete","usage":{"cost_in_usd_ticks":3000000000}}"#,
+        ),
+        "/v1/failed/responses" => (
+            200,
+            "application/json",
+            r#"{"status":"failed","error":{"message":"internal failure"},"usage":{"cost_in_usd_ticks":3000000000}}"#,
+        ),
+        "/v1/billed-error/responses" => (
+            500,
+            "application/json",
+            r#"{"error":{"message":"internal failure"},"usage":{"cost_in_usd_ticks":3000000000}}"#,
+        ),
+        "/v1/invalid/responses" => (
+            200,
+            "application/json",
+            r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"summary\":\"Done\",\"posts\":{}}"}]}],"usage":{"cost_in_usd_ticks":3000000000}}"#,
+        ),
+        "/v1/unknown/responses" => (
+            200,
+            "application/json",
+            r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"summary\":\"None found.\",\"posts\":[]}"}]}]}"#,
+        ),
         "/v1/unauthorized/responses" => (
             401,
             "application/json",
@@ -207,6 +248,11 @@ fn handle_connection(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     )?;
+    let pause = gate.lock().unwrap().take();
+    if let Some((started, paused)) = pause {
+        let _ = started.send(());
+        let _ = paused.recv_timeout(Duration::from_secs(20));
+    }
     stream.write_all(payload.as_bytes())?;
     Ok(())
 }
@@ -219,9 +265,8 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn command(server: &TestServer) -> Command {
     static CACHE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let isolated_cache = std::env::temp_dir().join(format!(
-        "xavier-cli-isolated-{}-{}",
-        std::process::id(),
+    let isolated_cache = server.ledger_dir.join(format!(
+        "cache-{}",
         CACHE_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
 
@@ -427,6 +472,27 @@ fn prints_the_request_body_on_dry_run_without_calling_the_api() {
 }
 
 #[test]
+fn missing_option_values_never_consume_flags_or_send_requests() {
+    let server = TestServer::start();
+    for flag in ["--ledger-dir", "--cache-dir", "--model", "--replay", "-n"] {
+        for next in ["--dry-run", "--budget-usd", "--", "--json-errors", "-v"] {
+            let output = command(&server)
+                .current_dir(&server.ledger_dir)
+                .args(["query", "--json-errors", flag, next, "0.01"])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{flag} {next}");
+            assert!(output.stdout.is_empty());
+            assert_eq!(json_stderr(&output)["error"]["code"], "usage");
+        }
+    }
+    assert!(server.requests().is_empty());
+    assert_eq!(fs::read_dir(&server.ledger_dir).unwrap().count(), 0);
+    let ok = run_cli(&server, &["query", "--cache-dir=-folder", "--dry-run"], &[]);
+    assert!(ok.status.success());
+}
+
+#[test]
 fn fails_with_exit_code_2_when_the_key_is_missing() {
     let server = TestServer::start();
     let output = run_cli(&server, &["grok 4.7"], &[("XAI_API_KEY", "")]);
@@ -533,6 +599,7 @@ fn maps_http_failures_to_json_error_codes() {
         assert_eq!(error["http_status"], status, "case {suffix}");
         assert_eq!(error["retryable"], retryable, "case {suffix}");
     }
+    assert!(read_ledger(&server).is_empty());
 }
 
 #[test]
@@ -1022,5 +1089,285 @@ fn prints_help_and_version() {
         "stderr: {}",
         stderr(&version)
     );
-    assert_eq!(stdout(&version).trim(), "xavier 1.0.0");
+    assert_eq!(stdout(&version).trim(), "xavier 1.1.0");
+}
+
+#[test]
+fn rejected_responses_record_usage_once_without_polluting_json_errors_or_cache() {
+    for (suffix, code, retryable, cost) in [
+        ("incomplete", "incomplete", true, 0.3),
+        ("failed", "server", true, 0.3),
+        ("billed-error", "server", true, 0.3),
+        ("invalid", "invalid_response", false, 0.3),
+        ("stub", "placeholder", true, 0.001234),
+    ] {
+        let server = TestServer::start();
+        let cache = TempDir::new("rejected");
+        let base = format!("{}/{}", server.base_url(), suffix);
+        let args = ["query", "--budget-usd", "0.30", "--json-errors", "-v"];
+        let run = || run_cli_with_cache(&server, cache.path(), &args, &[("XAI_BASE_URL", &base)]);
+        let output = run();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{suffix}: {}",
+            stderr(&output)
+        );
+        assert!(output.stdout.is_empty());
+        let error = &json_stderr(&output)["error"];
+        assert_eq!(error["code"], code);
+        assert_eq!(error["retryable"], retryable);
+        let entries = read_ledger(&server);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["cost_usd"], cost);
+        assert_eq!(entries[0]["failed"], true);
+        assert!(cache.files().is_empty());
+
+        let refusal = run();
+        assert_eq!(refusal.status.code(), Some(4));
+        assert_eq!(json_stderr(&refusal)["error"]["code"], "budget_exceeded");
+        let stats = run_cli(&server, &["stats", "--json"], &[]);
+        let totals: Value = serde_json::from_slice(&stats.stdout).unwrap();
+        assert_eq!(totals["runs"], 0);
+        assert_eq!(totals["failed_attempts"], 1);
+        assert_eq!(totals["by_day"][0]["failed_attempts"], 1);
+        assert_eq!(totals["by_model"][0]["failed_attempts"], 1);
+        assert_eq!(totals["cost_usd"], cost);
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[test]
+fn raw_replay_accepts_an_incomplete_response_without_repeating_the_charge() {
+    let server = TestServer::start();
+    let base = format!("{}/incomplete", server.base_url());
+    let live = run_cli(&server, &["query", "--raw"], &[("XAI_BASE_URL", &base)]);
+    assert!(live.status.success());
+    let path = server.ledger_dir.join("incomplete.json");
+    fs::write(&path, &live.stdout).unwrap();
+    let replay = run_cli(
+        &server,
+        &["--replay", path.to_str().unwrap(), "--raw"],
+        &[("XAI_API_KEY", "")],
+    );
+    assert!(replay.status.success(), "{}", stderr(&replay));
+    assert_eq!(live.stdout, replay.stdout);
+    assert_eq!(server.requests().len(), 1);
+    let entries = read_ledger(&server);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["cost_usd"], 0.3);
+    assert_eq!(entries[0]["failed"], true);
+}
+
+#[test]
+fn unknown_cost_stops_budgeted_requests_but_allows_free_cache_hits() {
+    let server = TestServer::start();
+    let cache = TempDir::new("unknown");
+    let base = format!("{}/unknown", server.base_url());
+    let run = |query| {
+        run_cli_with_cache(
+            &server,
+            cache.path(),
+            &[query, "--budget-usd", "10", "--json-errors"],
+            &[("XAI_BASE_URL", &base)],
+        )
+    };
+    let first = run("first");
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(stderr(&first).contains("Unknown cost"));
+    assert!(read_ledger(&server)[0]["cost_usd"].is_null());
+    let second = run("second");
+    assert_eq!(second.status.code(), Some(4));
+    assert!(
+        json_stderr(&second)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown cost")
+    );
+    assert!(run("first").status.success());
+    assert_eq!(read_ledger(&server)[1]["cost_usd"], 0.0);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn failed_usage_without_a_writable_ledger_does_not_suggest_a_paid_retry() {
+    let server = TestServer::start();
+    fs::create_dir(ledger_file(&server)).unwrap();
+    let base = format!("{}/incomplete", server.base_url());
+    let output = run_cli(
+        &server,
+        &["query", "--json-errors"],
+        &[("XAI_BASE_URL", &base)],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = &json_stderr(&output)["error"];
+    assert_eq!(error["code"], "ledger");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn budget_requires_a_writable_ledger_before_sending() {
+    let server = TestServer::start();
+    fs::create_dir(ledger_file(&server)).unwrap();
+    let output = run_cli(
+        &server,
+        &["query", "--budget-usd", "1", "--json-errors"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = &json_stderr(&output)["error"];
+    assert_eq!(error["code"], "ledger");
+    assert_eq!(error["retryable"], false);
+    assert!(server.requests().is_empty());
+}
+
+fn spawn_cli(command: &mut Command) -> std::process::Child {
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn closing_the_output_pipe_does_not_panic_or_lose_the_charge() {
+    let server = TestServer::start();
+    let (started, resume) = server.hold_response();
+    let mut child = spawn_cli(command(&server).args(["query", "--raw", "--budget-usd", "1"]));
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    drop(child.stdout.take());
+    resume.send(()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(output.stderr.is_empty());
+    let entries = read_ledger(&server);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["cost_usd"], 0.001234);
+}
+
+#[test]
+fn body_stalled_after_headers_returns_one_retryable_timeout() {
+    let server = TestServer::start();
+    let (started, resume) = server.hold_response();
+    let child =
+        spawn_cli(command(&server).args(["query", "--timeout", "5", "--json-errors", "-v"]));
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let output = child.wait_with_output().unwrap();
+    drop(resume);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = &json_stderr(&output)["error"];
+    assert_eq!(error["code"], "timeout");
+    assert_eq!(error["retryable"], true);
+    assert_eq!(error["http_status"], 200);
+}
+
+#[test]
+fn concurrent_budget_checks_include_estimates_and_settle_to_actual_spend() {
+    let server = TestServer::start();
+    let (started, resume) = server.hold_response();
+    let args = ["--budget-usd", "0.31", "--no-cache", "--json-errors"];
+    let first = spawn_cli(command(&server).arg("first").args(args));
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let second = command(&server).arg("second").args(args).output().unwrap();
+    assert_eq!(second.status.code(), Some(4), "{}", stderr(&second));
+    assert!(
+        json_stderr(&second)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("reserved")
+    );
+    assert_eq!(server.requests().len(), 1);
+    resume.send(()).unwrap();
+    let output = first.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let retry = command(&server).arg("second").args(args).output().unwrap();
+    assert!(retry.status.success(), "{}", stderr(&retry));
+    assert_eq!(server.requests().len(), 2);
+    assert_eq!(read_ledger(&server).len(), 2);
+}
+
+#[test]
+fn concurrent_cache_misses_share_one_request_and_record_all_hits() {
+    let server = TestServer::start();
+    let cache = TempDir::new("shared");
+    let (started, resume) = server.hold_response();
+    let search = || {
+        spawn_cli(
+            command(&server)
+                .env("XAVIER_CACHE_DIR", cache.path())
+                .args(["shared", "--json", "--budget-usd", "0.30"]),
+        )
+    };
+    let first = search();
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let waiters: Vec<_> = (0..6).map(|_| search()).collect();
+    resume.send(()).unwrap();
+    let output = first.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    for waiter in waiters {
+        let output = waiter.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["meta"]["cache"]["hit"], true);
+    }
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(cache.files().len(), 1);
+    let entries = read_ledger(&server);
+    assert_eq!(entries.len(), 7);
+    assert_eq!(entries[0]["cost_usd"], 0.001234);
+    assert!(
+        entries[1..]
+            .iter()
+            .all(|row| row["cached"] == true && row["cost_usd"] == 0.0)
+    );
+}
+
+#[test]
+fn interrupted_process_releases_cache_lock_and_abandoned_estimate() {
+    let server = TestServer::start();
+    let cache = TempDir::new("interrupted");
+    let (started, resume) = server.hold_response();
+    let args = ["query", "--budget-usd", "0.30"];
+    let mut child = spawn_cli(
+        command(&server)
+            .env("XAVIER_CACHE_DIR", cache.path())
+            .args(args),
+    );
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(resume);
+    let retry = run_cli_with_cache(&server, cache.path(), &args, &[]);
+    assert!(retry.status.success(), "{}", stderr(&retry));
+    assert_eq!(server.requests().len(), 2);
+    assert_eq!(read_ledger(&server).len(), 1);
+    assert_eq!(
+        fs::read_dir(server.ledger_dir.join("ledger.reservations"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn a_failed_budget_settlement_is_a_nonretryable_error() {
+    let server = TestServer::start();
+    let (started, resume) = server.hold_response();
+    let child =
+        spawn_cli(command(&server).args(["query", "--budget-usd", "1", "--json-errors", "-v"]));
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    fs::remove_file(ledger_file(&server)).unwrap();
+    fs::create_dir(ledger_file(&server)).unwrap();
+    resume.send(()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = &json_stderr(&output)["error"];
+    assert_eq!(error["code"], "ledger");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(server.requests().len(), 1);
 }

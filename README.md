@@ -88,6 +88,9 @@ xavier "rust async" --from 7d --limit 10 --json
 xavier "AI agents" --handle karpathy,simonw --from 2026-10-01 --to 2026-10-25
 ```
 
+Attach values that start with a hyphen, as in `--cache-dir=-folder`. A separate
+flag after an option that needs a value causes a usage error before any request.
+
 ### Filters
 
 | Flag | Description |
@@ -103,8 +106,11 @@ xavier "AI agents" --handle karpathy,simonw --from 2026-10-01 --to 2026-10-25
 | `--images` | Let the model view images inside matched posts. |
 | `--videos` | Let the model watch videos inside matched posts. |
 
-`--to` is inclusive: `--to 2026-10-25` covers all of 25 October UTC. Internally it is
-converted to the exclusive `to_date` that xAI expects.
+`--to 2026-10-25` includes all of 25 October UTC. Xavier checks author and date
+filters locally before applying `--limit`. If either date bound is set, posts
+without a valid date are excluded. A handle in a post URL takes precedence over
+the author supplied by the model. For handle-free URLs, Xavier uses the reported
+author. The summary comes from the model and can mention posts filtered out locally.
 
 ### Output
 
@@ -116,7 +122,12 @@ converted to the exclusive `to_date` that xAI expects.
 | `--raw` | Raw xAI Responses API payload. |
 | `--dry-run` | Print the request body and exit without spending credits. |
 
-`--json` shape:
+A post has `verified: true` when its **status ID** matches an X Search citation.
+This check cannot establish authorship, dates, or the accuracy of an excerpt.
+With no usable citations, posts are marked unverified. If citations are present,
+Xavier drops posts whose IDs do not match.
+
+The following example shows the `--json` format.
 
 ```json
 {
@@ -172,7 +183,10 @@ converted to the exclusive `to_date` that xAI expects.
 
 ### Spend ledger and budget
 
-Every successful run appends one line to an append-only JSONL ledger:
+Xavier appends each successful search and cache hit to a JSONL ledger before
+writing output. Failed API or validation attempts with reported usage also get a
+row with `"failed":true`. This keeps charges visible even when the response is
+incomplete or a pipeline closes early. A successful row looks like this.
 
 ```json
 {"ts":"2026-11-02T12:00:00.000Z","cost_usd":0.001234,"cost_source":"api","posts_fetched":3,"model":"grok-4.7","query_hash":"...","cached":false}
@@ -199,24 +213,39 @@ xavier stats --since 7d      # last 7 days
 xavier stats --json          # machine-readable totals
 ```
 
-`stats` reports run count, total cost, cache hits, fetched posts, and totals by day
-and model. Corrupt or partial ledger lines are skipped. Cache hits are recorded with
-`cost_usd = 0` and `cached = true`.
+`stats` counts successful searches and hits in `runs`, and reports failed attempts
+separately in `failed_attempts`. Spend and fetched-post totals include both kinds
+of rows. Cache hits have `cost_usd = 0` and `cached = true`. The reader streams
+the ledger and skips malformed lines. Appends preserve any valid final row
+without a newline and separate an interrupted write from the next row.
 
 | Flag | Description |
 | --- | --- |
-| `--ledger <on\|off>` | Record successful runs. Default `on`. |
+| `--ledger <on\|off>` | Record searches, cache hits and reported usage on failures. Default `on`. |
 | `--ledger-dir <path>` | Ledger directory. |
 | `--ledger-query` | Store query text. Off by default. |
-| `--budget-usd <amount>` | Refuse to start when window spend plus the soft estimate would exceed this amount. |
+| `--budget-usd <amount>` | Check recorded spend, pending reservations and this request's estimate. Requires the ledger. |
 | `--budget-window <duration>` | Budget window: `30d`, `12h`, `2w`. Default `30d`. |
 | `--budget-multiplier <n>` | Preflight estimate multiplier. Default `3`. |
 
-The preflight estimate is deliberately soft: `x_posts_fetched` can exceed `--limit`, so
-it prices `--limit * --budget-multiplier` posts at $0.005 each. The check runs before
-the request and refuses with exit code 4. After a response, the ledger is updated and
-the hard check warns if the window now exceeds the budget; further runs are refused.
-A budget cannot undo spend from the request that already completed.
+Before a budgeted request, Xavier reserves `--limit × --budget-multiplier × $0.005`
+under a short ledger lock. Concurrent budgeted searches sharing the ledger see each
+other's estimates. Exit 4 means the projected spend exceeds the budget or a cost
+in the active window is unknown. A free cache hit skips this check.
+
+The budget is a **soft limit**. xAI can fetch more posts than requested. Xavier
+replaces the reservation with the reported or estimated cost and warns if a
+successful request takes spend over budget. Requests run without `--budget-usd`
+do not reserve funds. The next check reclaims reservations left by exited
+processes. If a process stops before receiving usage, check the provider's
+charges before retrying.
+
+If Xavier can neither read nor estimate a charge, it records `cost_usd: null`.
+Check `unknown_cost_runs` in `stats` and reconcile the row or wait until it leaves
+the window. Ledger failures with a budget return a non-retryable `ledger` error.
+Without a budget, a successful search still prints its result and warns on stderr
+if the ledger write fails. If a failed request reports usage and the write also
+fails, Xavier returns `ledger` so automation can reconcile the charge before retrying.
 
 ### Cache
 
@@ -224,7 +253,10 @@ Successful results, including zero-post results, are cached on disk for 15 minut
 default. Repeating the same request reuses the stored result instead of paying xAI again.
 The key covers the query, base URL, model, effort, turn limit, post limit, date and author
 filters, sort hint, and image/video flags. `meta.cache` reports whether a result was a hit,
-how old the entry was, and the API cost the hit avoided; Markdown adds `cache=hit`.
+how old the entry was, and the API cost the hit avoided. Markdown adds `cache=hit`.
+Concurrent searches for the same missing entry share a per-key lock. After waiting,
+each search checks for a fresh result before spending credits. Explicit refreshes
+always request a replacement. Invalid responses never populate the cache.
 
 | Flag | Description |
 | --- | --- |
@@ -236,14 +268,20 @@ how old the entry was, and the API cost the hit avoided; Markdown adds `cache=hi
 | `--replay <file>` | Render a raw xAI response or a xavier cache entry offline. |
 
 The cache directory is `XAVIER_CACHE_DIR` when set, otherwise `~/Library/Caches/xavier`
-on macOS, `%LOCALAPPDATA%\xavier` on Windows, or `$XDG_CACHE_HOME/xavier`
-(`~/.cache/xavier` fallback) elsewhere. Entries are written atomically with `0600`
-permissions. Cached post text is stored as plain JSON readable by your user account;
-delete the cache directory to clear it. Corrupt or expired entries are ignored and removed.
+on macOS, `%LOCALAPPDATA%\xavier\cache` on Windows, or `$XDG_CACHE_HOME/xavier`
+(`~/.cache/xavier` fallback) elsewhere. Xavier replaces plaintext JSON files
+atomically and creates them with `0600` permissions on Unix. It ignores corrupt or
+expired entries and removes them on the next normal cache fill.
+
+To clear the default cache, close running searches and delete only the cache
+directory. **On Windows, keep the parent `%LOCALAPPDATA%\xavier` directory.**
+It holds the spend ledger. Older Windows versions of Xavier stored cache files
+there too. You can remove those individual hash-named `.json` files separately.
 
 Cache hits are resolved before `XAI_API_KEY` is checked, so repeat queries and `--replay`
-work offline. `--raw` runs may read a cached payload but never write one; `--dry-run` does
-not touch the cache. Replay does not require a key and never makes a request.
+work offline. `--raw` can read cached payloads and never writes cache entries.
+`--replay <file> --raw` prints the original JSON even for incomplete responses.
+Dry runs and replay skip the cache, ledger, and network.
 
 ### Other flags
 
@@ -291,12 +329,13 @@ stderr and stdout stays empty:
 | `not_found` | 1 | no | The model or endpoint does not exist (HTTP 404). |
 | `rate_limited` | 1 | yes | The API rate limited the request (HTTP 429). |
 | `server` | 1 | yes | The API failed internally (HTTP 5xx or a failed response). |
-| `timeout` | 1 | yes | The request exceeded `--timeout`. |
+| `timeout` | 1 | yes | The request exceeded `--timeout`, including while reading the body. |
 | `network` | 1 | yes | xAI could not be reached. |
 | `invalid_response` | 1 | no | The response was malformed or unparseable. |
 | `incomplete` | 1 | yes | The model stopped before finishing; raise `--max-turns` or retry. |
 | `placeholder` | 1 | yes | The model returned a placeholder instead of results. |
-| `budget_exceeded` | 4 | no | The window spend plus the preflight estimate would exceed `--budget-usd`. |
+| `budget_exceeded` | 4 | no | Projected spend exceeds the budget or a cost in the window is unknown. |
+| `ledger` | 1 | no | Ledger access failed. Reconcile any unrecorded charge before retrying. |
 | `empty` | 2 | no | No query was provided. |
 
 Retry only when `retryable` is `true`, and back off between attempts. For `auth`,
@@ -308,15 +347,16 @@ Use `hint` for the suggested remediation.
 | Code | Meaning |
 | --- | --- |
 | 0 | Success, including zero matches. |
-| 1 | API, network, or response error. |
+| 1 | API, network, response, ledger, or output error. |
 | 2 | Usage or configuration error (bad flag, missing key, empty query). |
-| 4 | Budget refusal: the window spend plus the preflight estimate exceeds `--budget-usd`. |
+| 4 | Budget refused because spend would exceed the limit or a charge is unknown. |
 
 ## Architecture
 
-- `src/cli.rs` — command flow: replay, cache lookup, budget preflight, request, store, ledger, render.
+- `src/cli.rs` — replay, cache lookup, budget preflight, request, accounting, cache fill, and output.
 - `src/cache.rs` — SHA-256 cache keys, directory resolution, atomic load/store, replay parsing.
-- `src/ledger.rs` — JSONL ledger, spend aggregation, stats, and budget checks.
+- `src/ledger.rs` — JSONL appends, streaming spend aggregation and stats.
+- `src/budget.rs`, `src/storage.rs` — budget reservations, private files and process locks.
 - `src/xai.rs` — request construction, xAI HTTP, response normalization and citations.
 - `src/output.rs` — Markdown, JSON, JSONL, and stats rendering.
 - `src/args.rs` — flags, `CacheMode`, `LedgerMode`, `stats` parsing, option validation.

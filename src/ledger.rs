@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+#[cfg(test)]
+use std::fs;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
@@ -8,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cost::round_usd;
-use crate::errors::{AppError, Result};
+use crate::errors::{AppError, ErrorCode, Result};
+use crate::storage;
 use crate::types::CostSource;
 
 pub const LEDGER_FILE: &str = "ledger.jsonl";
@@ -31,6 +34,9 @@ pub struct LedgerEntry {
     pub query: Option<String>,
     #[serde(default)]
     pub cached: bool,
+    /// Older rows and successful searches omit this flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 pub struct RunRecord<'a> {
@@ -59,6 +65,7 @@ impl LedgerEntry {
             query_hash: query_hash(record.query),
             query: record.store_query.then(|| normalize_query(record.query)),
             cached: record.cached,
+            failed: false,
         }
     }
 
@@ -132,10 +139,10 @@ pub fn default_dir(env: &HashMap<String, String>) -> Result<PathBuf> {
         }
     }
 
-    Err(AppError::runtime_with_hint(
-        "Could not resolve the ledger directory.",
-        "Set XAVIER_LEDGER_DIR or pass --ledger-dir.",
-    ))
+    Err(
+        AppError::new(ErrorCode::Ledger, "Could not resolve the ledger directory.")
+            .with_hint("Set XAVIER_LEDGER_DIR or pass --ledger-dir."),
+    )
 }
 
 fn home_dir(env: &HashMap<String, String>) -> Option<PathBuf> {
@@ -145,58 +152,70 @@ fn home_dir(env: &HashMap<String, String>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Append one entry as a single line. The write uses `O_APPEND` and one
-/// `write_all`, so concurrent appends stay line-atomic on supported platforms.
+/// Serialize writers with budget checks, including any repair of a missing
+/// newline after an interrupted append.
 pub fn append(path: &Path, entry: &LedgerEntry) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    Writer::open(path)?.append(entry)
+}
+
+pub(crate) struct Writer {
+    file: File,
+    _lock: File,
+}
+
+impl Writer {
+    pub(crate) fn len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
     }
-    let line = serde_json::to_string(entry).map_err(io::Error::other)?;
-    let mut bytes = Vec::with_capacity(line.len() + 1);
-    bytes.extend_from_slice(line.as_bytes());
-    bytes.push(b'\n');
 
-    let mut file = open_append(path)?;
-    file.write_all(&bytes)
-}
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let lock = storage::lock(&path.with_extension("jsonl.lock"))?;
+        let file = storage::private_file()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path)?;
+        Ok(Self { file, _lock: lock })
+    }
 
-#[cfg(unix)]
-fn open_append(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_append(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
+    pub(crate) fn append(&mut self, entry: &LedgerEntry) -> io::Result<()> {
+        let mut bytes = Vec::with_capacity(256);
+        if self.len()? > 0 {
+            self.file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            self.file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                bytes.push(b'\n');
+            }
+        }
+        serde_json::to_writer(&mut bytes, entry).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        self.file.write_all(&bytes)
+    }
 }
 
 /// Read every valid entry. Missing files are empty; corrupt lines are skipped.
 pub fn read_entries(path: &Path) -> io::Result<Vec<LedgerEntry>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    Ok(parse_entries(&String::from_utf8_lossy(&bytes)))
+    let mut entries = Vec::new();
+    scan_entries(path, |entry, _| entries.push(entry))?;
+    Ok(entries)
 }
 
 pub fn parse_entries(text: &str) -> Vec<LedgerEntry> {
-    text.lines().filter_map(parse_entry).collect()
+    text.lines()
+        .filter_map(parse_entry)
+        .map(|(entry, _)| entry)
+        .collect()
 }
 
-fn parse_entry(line: &str) -> Option<LedgerEntry> {
+fn parse_entry(line: &str) -> Option<(LedgerEntry, DateTime<Utc>)> {
     let line = line.trim();
     if line.is_empty() {
         return None;
     }
     let entry: LedgerEntry = serde_json::from_str(line).ok()?;
-    if entry.query_hash.is_empty() || entry.timestamp().is_none() {
+    let timestamp = entry.timestamp()?;
+    if entry.query_hash.is_empty() {
         return None;
     }
     if entry
@@ -208,7 +227,68 @@ fn parse_entry(line: &str) -> Option<LedgerEntry> {
     if entry.posts_fetched < 0 {
         return None;
     }
-    Some(entry)
+    Some((entry, timestamp))
+}
+
+/// Keep only one JSONL record in memory, and reuse its validated timestamp.
+fn scan_entries(
+    path: &Path,
+    mut on_entry: impl FnMut(LedgerEntry, DateTime<Utc>),
+) -> io::Result<usize> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut input = BufReader::with_capacity(64 * 1024, file);
+    let mut line = Vec::new();
+    let mut count = 0;
+    while input.read_until(b'\n', &mut line)? > 0 {
+        if let Some((entry, timestamp)) = parse_entry(&String::from_utf8_lossy(&line)) {
+            count += 1;
+            on_entry(entry, timestamp);
+        }
+        line.clear();
+    }
+    Ok(count)
+}
+
+#[derive(Default)]
+pub(crate) struct WindowSpend {
+    pub usd: f64,
+    pub unknown: u64,
+}
+
+impl WindowSpend {
+    fn add(&mut self, entry: &LedgerEntry) {
+        match entry.cost_usd {
+            Some(cost) => self.usd += cost,
+            None if !entry.cached => self.unknown += 1,
+            None => {}
+        }
+    }
+
+    fn from_entries(entries: &[LedgerEntry], since: DateTime<Utc>) -> Self {
+        let mut spend = Self::default();
+        for entry in entries {
+            if entry.timestamp().is_some_and(|ts| ts >= since) {
+                spend.add(entry);
+            }
+        }
+        spend.usd = round_usd(spend.usd);
+        spend
+    }
+}
+
+pub(crate) fn spend_from_file(path: &Path, since: DateTime<Utc>) -> io::Result<WindowSpend> {
+    let mut spend = WindowSpend::default();
+    scan_entries(path, |entry, timestamp| {
+        if timestamp >= since {
+            spend.add(&entry);
+        }
+    })?;
+    spend.usd = round_usd(spend.usd);
+    Ok(spend)
 }
 
 pub fn window_start(now: DateTime<Utc>, seconds: u64) -> DateTime<Utc> {
@@ -220,31 +300,47 @@ pub fn window_start(now: DateTime<Utc>, seconds: u64) -> DateTime<Utc> {
         .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
+/// Total of known charges. Use `check_budget` to also guard against unknown costs.
 pub fn window_spend(entries: &[LedgerEntry], since: DateTime<Utc>) -> f64 {
-    round_usd(
-        entries
-            .iter()
-            .filter(|entry| entry.timestamp().is_some_and(|ts| ts >= since))
-            .filter_map(|entry| entry.cost_usd)
-            .sum(),
-    )
+    WindowSpend::from_entries(entries, since).usd
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BudgetCheck {
     pub spent_usd: f64,
+    pub unknown_cost_runs: u64,
     pub estimate_usd: f64,
     pub budget_usd: f64,
     pub window_seconds: u64,
 }
 
 impl BudgetCheck {
+    pub(crate) fn from_spend(
+        spend: WindowSpend,
+        window_seconds: u64,
+        budget_usd: f64,
+        estimate_usd: f64,
+    ) -> Self {
+        Self {
+            spent_usd: spend.usd,
+            unknown_cost_runs: spend.unknown,
+            estimate_usd: round_usd(estimate_usd),
+            budget_usd: round_usd(budget_usd),
+            window_seconds,
+        }
+    }
+
     pub fn projected_usd(&self) -> f64 {
         round_usd(self.spent_usd + self.estimate_usd)
     }
 
     pub fn exceeded(&self) -> bool {
-        self.projected_usd() > round_usd(self.budget_usd)
+        self.exceeded_with_pending(0.0)
+    }
+
+    pub(crate) fn exceeded_with_pending(&self, pending: f64) -> bool {
+        let projected = round_usd(self.projected_usd() + pending);
+        self.unknown_cost_runs > 0 || !projected.is_finite() || projected > self.budget_usd
     }
 }
 
@@ -256,18 +352,19 @@ pub fn check_budget(
     estimate_usd: f64,
 ) -> BudgetCheck {
     let since = window_start(now, window_seconds);
-    BudgetCheck {
-        spent_usd: window_spend(entries, since),
-        estimate_usd: round_usd(estimate_usd),
-        budget_usd: round_usd(budget_usd),
+    BudgetCheck::from_spend(
+        WindowSpend::from_entries(entries, since),
         window_seconds,
-    }
+        budget_usd,
+        estimate_usd,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DayStats {
     pub day: String,
     pub runs: u64,
+    pub failed_attempts: u64,
     pub cost_usd: f64,
     pub cache_hits: u64,
     pub posts_fetched: i64,
@@ -277,6 +374,7 @@ pub struct DayStats {
 pub struct ModelStats {
     pub model: String,
     pub runs: u64,
+    pub failed_attempts: u64,
     pub cost_usd: f64,
     pub cache_hits: u64,
     pub posts_fetched: i64,
@@ -287,6 +385,7 @@ pub struct LedgerStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
     pub runs: u64,
+    pub failed_attempts: u64,
     pub cost_usd: f64,
     pub cache_hits: u64,
     pub posts_fetched: i64,
@@ -298,82 +397,116 @@ pub struct LedgerStats {
 #[derive(Default)]
 struct Accumulator {
     runs: u64,
-    cost_usd: f64,
+    failed_attempts: u64,
+    spend: WindowSpend,
     cache_hits: u64,
     posts_fetched: i64,
-    unknown_cost_runs: u64,
 }
 
 impl Accumulator {
     fn add(&mut self, entry: &LedgerEntry) {
-        self.runs += 1;
-        match entry.cost_usd {
-            Some(cost) => self.cost_usd += cost,
-            None => self.unknown_cost_runs += 1,
+        if entry.failed {
+            self.failed_attempts += 1;
+        } else {
+            self.runs += 1;
         }
+        self.spend.add(entry);
         if entry.cached {
             self.cache_hits += 1;
         }
-        self.posts_fetched += entry.posts_fetched.max(0);
+        self.posts_fetched = self
+            .posts_fetched
+            .saturating_add(entry.posts_fetched.max(0));
     }
 }
 
 pub fn aggregate(entries: &[LedgerEntry], since: Option<DateTime<Utc>>) -> LedgerStats {
-    let mut total = Accumulator::default();
-    let mut by_day: BTreeMap<String, Accumulator> = BTreeMap::new();
-    let mut by_model: BTreeMap<String, Accumulator> = BTreeMap::new();
-
+    let mut stats = StatsBuilder::default();
     for entry in entries {
-        let Some(timestamp) = entry.timestamp() else {
-            continue;
-        };
-        if since.is_some_and(|since| timestamp < since) {
-            continue;
+        if let Some(ts) = entry.timestamp() {
+            stats.add(entry, ts, since);
         }
-        total.add(entry);
-        by_day
-            .entry(timestamp.format("%Y-%m-%d").to_string())
-            .or_default()
-            .add(entry);
-        by_model.entry(entry.model.clone()).or_default().add(entry);
     }
+    stats.finish(since)
+}
 
-    let mut by_model: Vec<ModelStats> = by_model
-        .into_iter()
-        .map(|(model, accumulator)| ModelStats {
-            model,
-            runs: accumulator.runs,
-            cost_usd: round_usd(accumulator.cost_usd),
-            cache_hits: accumulator.cache_hits,
-            posts_fetched: accumulator.posts_fetched,
-        })
-        .collect();
-    by_model.sort_by(|left, right| {
-        right
-            .cost_usd
-            .partial_cmp(&left.cost_usd)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.model.cmp(&right.model))
-    });
+pub(crate) fn stats_from_file(
+    path: &Path,
+    since: Option<DateTime<Utc>>,
+) -> io::Result<(LedgerStats, usize)> {
+    let mut stats = StatsBuilder::default();
+    let count = scan_entries(path, |entry, ts| stats.add(&entry, ts, since))?;
+    Ok((stats.finish(since), count))
+}
 
-    LedgerStats {
-        since: since.map(format_timestamp),
-        runs: total.runs,
-        cost_usd: round_usd(total.cost_usd),
-        cache_hits: total.cache_hits,
-        posts_fetched: total.posts_fetched,
-        unknown_cost_runs: total.unknown_cost_runs,
-        by_day: by_day
+#[derive(Default)]
+struct StatsBuilder {
+    total: Accumulator,
+    by_day: BTreeMap<chrono::NaiveDate, Accumulator>,
+    by_model: BTreeMap<String, Accumulator>,
+}
+impl StatsBuilder {
+    fn add(&mut self, entry: &LedgerEntry, ts: DateTime<Utc>, since: Option<DateTime<Utc>>) {
+        if since.is_some_and(|since| ts < since) {
+            return;
+        }
+        self.total.add(entry);
+        self.by_day.entry(ts.date_naive()).or_default().add(entry);
+        if let Some(acc) = self.by_model.get_mut(&entry.model) {
+            acc.add(entry);
+        } else {
+            self.by_model
+                .entry(entry.model.clone())
+                .or_default()
+                .add(entry);
+        }
+    }
+    fn finish(self, since: Option<DateTime<Utc>>) -> LedgerStats {
+        let Self {
+            total,
+            by_day,
+            by_model,
+        } = self;
+        let mut by_model: Vec<ModelStats> = by_model
             .into_iter()
-            .map(|(day, accumulator)| DayStats {
-                day,
+            .map(|(model, accumulator)| ModelStats {
+                model,
                 runs: accumulator.runs,
-                cost_usd: round_usd(accumulator.cost_usd),
+                failed_attempts: accumulator.failed_attempts,
+                cost_usd: round_usd(accumulator.spend.usd),
                 cache_hits: accumulator.cache_hits,
                 posts_fetched: accumulator.posts_fetched,
             })
-            .collect(),
-        by_model,
+            .collect();
+        by_model.sort_by(|left, right| {
+            right
+                .cost_usd
+                .partial_cmp(&left.cost_usd)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.model.cmp(&right.model))
+        });
+
+        LedgerStats {
+            since: since.map(format_timestamp),
+            runs: total.runs,
+            failed_attempts: total.failed_attempts,
+            cost_usd: round_usd(total.spend.usd),
+            cache_hits: total.cache_hits,
+            posts_fetched: total.posts_fetched,
+            unknown_cost_runs: total.spend.unknown,
+            by_day: by_day
+                .into_iter()
+                .map(|(day, accumulator)| DayStats {
+                    day: day.format("%Y-%m-%d").to_string(),
+                    runs: accumulator.runs,
+                    failed_attempts: accumulator.failed_attempts,
+                    cost_usd: round_usd(accumulator.spend.usd),
+                    cache_hits: accumulator.cache_hits,
+                    posts_fetched: accumulator.posts_fetched,
+                })
+                .collect(),
+            by_model,
+        }
     }
 }
 
@@ -426,6 +559,7 @@ mod tests {
             query_hash: query_hash("grok"),
             query: None,
             cached,
+            failed: false,
         }
     }
 
@@ -509,6 +643,20 @@ mod tests {
     }
 
     #[test]
+    fn appending_preserves_unterminated_rows_and_isolates_truncated_rows() {
+        let temp = TempDir::new("tails");
+        let path = temp.path.join(LEDGER_FILE);
+        let first = entry("2026-11-01T10:00:00Z", Some(0.1), "first", false);
+        let next = entry("2026-11-02T10:00:00Z", Some(0.2), "next", false);
+        fs::write(&path, serde_json::to_vec(&first).unwrap()).unwrap();
+        append(&path, &next).unwrap();
+        assert_eq!(read_entries(&path).unwrap(), [first, next.clone()]);
+        fs::write(&path, br#"{"ts":"2026-"#).unwrap();
+        append(&path, &next).unwrap();
+        assert_eq!(read_entries(&path).unwrap(), [next]);
+    }
+
+    #[test]
     fn missing_ledger_reads_as_empty() {
         let temp = TempDir::new("missing");
         assert!(
@@ -516,6 +664,46 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn streaming_totals_match_slice_api_across_invalid_lines_and_window_boundaries() {
+        let temp = TempDir::new("stream");
+        let path = temp.path.join(LEDGER_FILE);
+        let since = now();
+        assert_eq!(spend_from_file(&path, since).unwrap().usd, 0.0);
+        assert_eq!(
+            stats_from_file(&path, None).unwrap(),
+            (aggregate(&[], None), 0)
+        );
+
+        let mut first = entry("2026-11-02T12:00:00Z", Some(0.25), "grok-4.7", false);
+        first.query = Some("a".repeat(70_000));
+        let entries = [
+            first,
+            entry("2026-11-02T11:59:59Z", Some(0.4), "grok-4.7", false),
+            entry("2026-11-03T01:00:00+02:00", None, "grok-4.6", false),
+            entry("2026-11-03T00:00:00Z", Some(0.0), "grok-4.6", true),
+        ];
+        let lines = entries
+            .iter()
+            .map(|item| serde_json::to_string(item).unwrap())
+            .collect::<Vec<_>>();
+        fs::write(&path, lines.join("\r\nmalformed\n\n")).unwrap();
+        assert_eq!(read_entries(&path).unwrap(), entries);
+        let (stats, valid) = stats_from_file(&path, Some(since)).unwrap();
+        assert_eq!(valid, 4);
+        assert_eq!(stats, aggregate(&entries, Some(since)));
+        assert_eq!(stats.runs, 3);
+        assert_eq!(stats.by_day[0].runs, 2);
+        assert_eq!(stats.cache_hits, 1);
+        assert_eq!(stats.unknown_cost_runs, 1);
+        assert_eq!(spend_from_file(&path, since).unwrap().unknown, 1);
+        assert_eq!(
+            spend_from_file(&path, since).unwrap().usd,
+            window_spend(&entries, since)
+        );
+        assert_eq!(stats.cost_usd, 0.25);
     }
 
     #[test]
@@ -592,6 +780,20 @@ mod tests {
     }
 
     #[test]
+    fn unknown_costs_block_only_in_window_uncached_budget_checks() {
+        let mut entries = vec![
+            entry("2026-10-01T10:00:00Z", None, "old", false),
+            entry("2026-11-02T10:00:00Z", None, "cached", true),
+        ];
+        let check = check_budget(&entries, now(), 86_400, 1.0, 0.3);
+        assert!(!check.exceeded());
+        entries.push(entry("2026-11-02T10:00:00Z", None, "unknown", false));
+        let check = check_budget(&entries, now(), 86_400, 1.0, 0.3);
+        assert_eq!(check.unknown_cost_runs, 1);
+        assert!(check.exceeded());
+    }
+
+    #[test]
     fn resolves_explicit_and_platform_paths() {
         let env = HashMap::new();
         let explicit = resolve_path(Some("/tmp/xavier-ledger"), &env).unwrap();
@@ -604,13 +806,18 @@ mod tests {
         );
 
         let home = "/tmp/xavier-home";
-        let env = HashMap::from([("HOME".to_string(), home.to_string())]);
+        let env = HashMap::from([
+            ("HOME".to_string(), home.to_string()),
+            ("LOCALAPPDATA".to_string(), home.to_string()),
+        ]);
         let default = default_dir(&env).unwrap();
         if cfg!(target_os = "macos") {
             assert_eq!(
                 default,
                 Path::new(home).join("Library/Application Support/xavier")
             );
+        } else if cfg!(windows) {
+            assert_eq!(default, Path::new(home).join("xavier"));
         } else {
             assert_eq!(default, Path::new(home).join(".local/share/xavier"));
         }
