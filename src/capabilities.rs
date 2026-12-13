@@ -175,7 +175,7 @@ pub fn manifest() -> Value {
                 "name": "--ledger",
                 "type": "string",
                 "values": ["on", "off"],
-                "description": "Record successful runs in the local ledger."
+                "description": "Record searches, cache hits, and reported usage on failures."
             },
             {
                 "name": "--ledger-dir",
@@ -190,7 +190,7 @@ pub fn manifest() -> Value {
             {
                 "name": "--budget-usd",
                 "type": "number",
-                "description": "Refuse to run when the window spend plus the preflight estimate would exceed this amount."
+                "description": "Refuse paid requests if costs are unknown or spend plus pending and new estimates would exceed this amount."
             },
             {
                 "name": "--budget-window",
@@ -273,7 +273,7 @@ pub fn manifest() -> Value {
             {
                 "name": "XAI_API_KEY",
                 "required": true,
-                "description": "xAI API key."
+                "description": "Required only for live xAI requests."
             },
             {
                 "name": "XAI_BASE_URL",
@@ -368,7 +368,7 @@ pub fn output_schema() -> Value {
                     },
                     "verified": {
                         "type": "boolean",
-                        "description": "True when the post URL appeared in X Search citations."
+                        "description": "True when the status ID matches an X Search citation. Author, date and excerpt are unverified."
                     }
                 }
             },

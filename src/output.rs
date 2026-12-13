@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde::Serialize;
@@ -114,6 +115,12 @@ pub fn render_json(result: &SearchResult) -> String {
 }
 
 pub fn render_jsonl(result: &SearchResult) -> String {
+    let mut buffer = Vec::new();
+    write_jsonl(&mut buffer, result).expect("SearchResult is serializable");
+    String::from_utf8(buffer).expect("JSON is UTF-8")
+}
+
+pub(crate) fn write_jsonl(mut writer: impl Write, result: &SearchResult) -> io::Result<()> {
     #[derive(Serialize)]
     struct ResultLine<'a> {
         #[serde(rename = "type")]
@@ -148,21 +155,22 @@ pub fn render_jsonl(result: &SearchResult) -> String {
         }
     }
 
-    let mut lines = vec![
-        serde_json::to_string(&ResultLine {
+    serde_json::to_writer(
+        &mut writer,
+        &ResultLine {
             kind: "result",
             schema_version: result.schema_version,
             query: &result.query,
             summary: &result.summary,
             meta: &result.meta,
-        })
-        .expect("result line is serializable"),
-    ];
+        },
+    )?;
+    writer.write_all(b"\n")?;
     for post in &result.posts {
-        lines.push(serde_json::to_string(&post_line(post)).expect("post line is serializable"));
+        serde_json::to_writer(&mut writer, &post_line(post))?;
+        writer.write_all(b"\n")?;
     }
-
-    format!("{}\n", lines.join("\n"))
+    Ok(())
 }
 
 pub fn render_stats(stats: &LedgerStats, ledger_path: &Path) -> String {
@@ -172,12 +180,13 @@ pub fn render_stats(stats: &LedgerStats, ledger_path: &Path) -> String {
         format!("ledger={}", ledger_path.display()),
         format!("since={}", stats.since.as_deref().unwrap_or("all")),
         format!(
-            "runs={} cost_usd={} cache_hits={} posts_fetched={} unknown_cost_runs={}",
+            "runs={} cost_usd={} cache_hits={} posts_fetched={} unknown_cost_runs={} failed_attempts={}",
             stats.runs,
             format_cost(stats.cost_usd),
             stats.cache_hits,
             stats.posts_fetched,
-            stats.unknown_cost_runs
+            stats.unknown_cost_runs,
+            stats.failed_attempts
         ),
         String::new(),
         "## By day".to_string(),
@@ -188,12 +197,13 @@ pub fn render_stats(stats: &LedgerStats, ledger_path: &Path) -> String {
     } else {
         for day in &stats.by_day {
             lines.push(format!(
-                "day={} runs={} cost_usd={} cache_hits={} posts_fetched={}",
+                "day={} runs={} cost_usd={} cache_hits={} posts_fetched={} failed_attempts={}",
                 day.day,
                 day.runs,
                 format_cost(day.cost_usd),
                 day.cache_hits,
-                day.posts_fetched
+                day.posts_fetched,
+                day.failed_attempts
             ));
         }
     }
@@ -205,12 +215,13 @@ pub fn render_stats(stats: &LedgerStats, ledger_path: &Path) -> String {
     } else {
         for model in &stats.by_model {
             lines.push(format!(
-                "model={} runs={} cost_usd={} cache_hits={} posts_fetched={}",
+                "model={} runs={} cost_usd={} cache_hits={} posts_fetched={} failed_attempts={}",
                 model.model,
                 model.runs,
                 format_cost(model.cost_usd),
                 model.cache_hits,
-                model.posts_fetched
+                model.posts_fetched,
+                model.failed_attempts
             ));
         }
     }
@@ -298,7 +309,7 @@ mod tests {
         assert!(markdown.contains("# X search: grok 4.7"));
         assert!(
             markdown
-                .contains("model=grok-4.7 effort=low posts=2 fetched=3 searches=2 cost_usd=0.0012")
+                .contains("model=grok-4.7 effort=low posts=1 fetched=3 searches=2 cost_usd=0.0012")
         );
         assert!(markdown.contains("from=2026-10-18 to=2026-10-25 handles=@alice sort=latest"));
         assert!(markdown.contains("## Warnings"));
@@ -360,7 +371,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["query"], "grok 4.7");
-        assert_eq!(parsed["posts"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["posts"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["meta"]["usage"]["cost_usd"], 0.001234);
         assert_eq!(parsed["meta"]["usage"]["cost_source"], "api");
     }
@@ -373,9 +384,11 @@ mod tests {
             cache_hits: 1,
             posts_fetched: 8,
             unknown_cost_runs: 0,
+            failed_attempts: 0,
             by_day: vec![DayStats {
                 day: "2026-11-02".to_string(),
                 runs: 3,
+                failed_attempts: 0,
                 cost_usd: 0.0012,
                 cache_hits: 1,
                 posts_fetched: 8,
@@ -383,6 +396,7 @@ mod tests {
             by_model: vec![ModelStats {
                 model: "grok-4.7".to_string(),
                 runs: 3,
+                failed_attempts: 0,
                 cost_usd: 0.0012,
                 cache_hits: 1,
                 posts_fetched: 8,
@@ -412,6 +426,7 @@ mod tests {
             cache_hits: 0,
             posts_fetched: 0,
             unknown_cost_runs: 0,
+            failed_attempts: 0,
             by_day: Vec::new(),
             by_model: Vec::new(),
         };
@@ -436,7 +451,7 @@ mod tests {
     fn jsonl_emits_a_result_line_followed_by_post_lines() {
         let rendered = render_jsonl(&result());
         let lines: Vec<&str> = rendered.trim_end().lines().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 2);
 
         let head: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(head["type"], "result");

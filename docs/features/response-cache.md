@@ -21,10 +21,15 @@ query while iterating.
   - `--cache-dir <path>`
   - `--replay <file>` to render a raw response or cache entry offline
 - Environment: `XAVIER_CACHE_DIR`, otherwise XDG cache (`~/Library/Caches/xavier` on
-  macOS, `%LOCALAPPDATA%\xavier` on Windows).
+  macOS, `%LOCALAPPDATA%\xavier\cache` on Windows). Keep the Windows parent
+  directory when clearing the cache because it contains the spend ledger.
 - Output: add `meta.cache = {hit, age_seconds, saved_usd}`; Markdown gets `cache=hit`.
-- Ignore corrupt or expired entries; write atomically with `0600` permissions.
-- `--raw` runs may read a cache entry but do not write one.
+- Ignore corrupt or expired entries. Use a buffered writer and one atomic rename.
+  Create files with `0600` permissions on Unix.
+- On a miss, lock the request key and check again with a fresh timestamp. Hold
+  the lock through storage. Refreshes also take the lock and skip both reads.
+- `--raw` runs may read a cache entry but do not write one. Raw replay bypasses
+  structured result validation so incomplete responses can be inspected offline.
 
 ## Implementation sketch
 

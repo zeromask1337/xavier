@@ -23,7 +23,7 @@ pub enum ErrorCode {
     RateLimited,
     /// The API failed internally (HTTP 5xx).
     Server,
-    /// The request timed out before a response arrived.
+    /// The request timed out while waiting for headers or reading the body.
     Timeout,
     /// The API could not be reached.
     Network,
@@ -35,12 +35,14 @@ pub enum ErrorCode {
     Placeholder,
     /// The configured spending budget was exhausted. Exit code 4.
     BudgetExceeded,
+    /// Ledger I/O failed. An already sent request may have incurred a charge.
+    Ledger,
     /// The input was empty, such as a missing query.
     Empty,
 }
 
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 14] = [
+    pub const ALL: [ErrorCode; 15] = [
         Self::Usage,
         Self::MissingApiKey,
         Self::Auth,
@@ -54,6 +56,7 @@ impl ErrorCode {
         Self::Incomplete,
         Self::Placeholder,
         Self::BudgetExceeded,
+        Self::Ledger,
         Self::Empty,
     ];
 
@@ -73,6 +76,7 @@ impl ErrorCode {
             Self::Incomplete => "incomplete",
             Self::Placeholder => "placeholder",
             Self::BudgetExceeded => "budget_exceeded",
+            Self::Ledger => "ledger",
             Self::Empty => "empty",
         }
     }
@@ -255,6 +259,7 @@ mod tests {
             (ErrorCode::Incomplete, "incomplete", true, 1),
             (ErrorCode::Placeholder, "placeholder", true, 1),
             (ErrorCode::BudgetExceeded, "budget_exceeded", false, 4),
+            (ErrorCode::Ledger, "ledger", false, 1),
             (ErrorCode::Empty, "empty", false, 2),
         ];
 

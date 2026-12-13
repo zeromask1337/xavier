@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::args::{CacheMode, Options};
 use crate::errors::{AppError, Result};
+use crate::storage;
 use crate::types::SearchResult;
 
 /// Bump when the cache entry shape or key inputs change.
@@ -33,12 +34,21 @@ pub struct CacheEntry {
 
 impl CacheEntry {
     pub fn new(key: String, result: &SearchResult, raw: Value, created_at: i64) -> Self {
+        Self::from_owned(key, result.clone(), raw, created_at)
+    }
+
+    pub(crate) fn from_owned(
+        key: String,
+        result: SearchResult,
+        raw: Value,
+        created_at: i64,
+    ) -> Self {
         Self {
             version: CACHE_FORMAT_VERSION,
             key,
             created_at,
             raw,
-            result: result.clone(),
+            result,
         }
     }
 }
@@ -73,40 +83,48 @@ impl CacheStore {
         self.dir.join(format!("{key}.{CACHE_FILE_EXTENSION}"))
     }
 
+    pub(crate) fn lock(&self, key: &str) -> io::Result<fs::File> {
+        storage::lock(&self.dir.join(".locks").join(key))
+    }
+
     /// Read a matching, unexpired entry. Corrupt, stale, or expired entries are
     /// removed and ignored; caching must never fail a search.
     pub fn load(&self, key: &str, now: i64) -> Option<LoadedCache> {
+        self.read(key, now, true)
+    }
+
+    /// An optimistic read must not unlink a fresh replacement made by a writer.
+    pub(crate) fn peek(&self, key: &str, now: i64) -> Option<LoadedCache> {
+        self.read(key, now, false)
+    }
+
+    fn read(&self, key: &str, now: i64, cleanup: bool) -> Option<LoadedCache> {
         let path = self.path(key);
-        let text = fs::read_to_string(&path).ok()?;
-        let entry: CacheEntry = match serde_json::from_str(&text) {
-            Ok(entry) => entry,
-            Err(_) => {
+        let bytes = fs::read(&path).ok()?;
+        let valid = serde_json::from_slice::<CacheEntry>(&bytes)
+            .ok()
+            .filter(|entry| {
+                let age = now.saturating_sub(entry.created_at);
+                entry.version == CACHE_FORMAT_VERSION
+                    && entry.key == key
+                    && age >= 0
+                    && (age as u64) < self.ttl_seconds
+            });
+        let Some(entry) = valid else {
+            if cleanup {
                 remove_quiet(&path);
-                return None;
             }
+            return None;
         };
-
-        if entry.version != CACHE_FORMAT_VERSION || entry.key != key {
-            remove_quiet(&path);
-            return None;
-        }
-
-        let age = now.saturating_sub(entry.created_at);
-        if age < 0 || age as u64 >= self.ttl_seconds {
-            remove_quiet(&path);
-            return None;
-        }
-
         Some(LoadedCache {
+            age_seconds: now.saturating_sub(entry.created_at) as u64,
             entry,
-            age_seconds: age as u64,
         })
     }
 
     /// Write an entry atomically with `0600` permissions on Unix.
     pub fn store(&self, entry: &CacheEntry) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
-        let bytes = serde_json::to_vec_pretty(entry).map_err(io::Error::other)?;
         let target = self.path(&entry.key);
         let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp = self.dir.join(format!(
@@ -116,25 +134,16 @@ impl CacheStore {
             unique
         ));
 
+        let file = storage::private_file()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         let result = (|| -> io::Result<()> {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-
-            #[cfg(windows)]
-            {
-                if target.exists() {
-                    fs::remove_file(&target)?;
-                }
-            }
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, entry).map_err(io::Error::other)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            drop(writer);
             fs::rename(&temp, &target)
         })();
 
@@ -171,7 +180,7 @@ fn platform_cache_dir(env: &HashMap<String, String>) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn platform_cache_dir(env: &HashMap<String, String>) -> Option<PathBuf> {
-    env_dir(env, "LOCALAPPDATA").map(|base| base.join("xavier"))
+    env_dir(env, "LOCALAPPDATA").map(|base| base.join("xavier").join("cache"))
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -450,6 +459,35 @@ mod tests {
         assert!(leftovers.is_empty());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overwrites_an_existing_entry_without_a_delete_step() {
+        let dir = temp_dir("overwrite");
+        let store = CacheStore::new(dir.clone(), 900);
+        let mut item = entry("same");
+        store.store(&item).unwrap();
+        item.created_at += 1;
+        item.raw["id"] = json!("refreshed");
+        store.store(&item).unwrap();
+        assert_eq!(store.load("same", 1_010).unwrap().entry, item);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clearing_the_windows_cache_preserves_the_ledger() {
+        let dir = temp_dir("windows-layout");
+        let env = HashMap::from([("LOCALAPPDATA".into(), dir.to_string_lossy().into_owned())]);
+        let ledger = crate::ledger::resolve_path(None, &env).unwrap();
+        let cache = resolve_cache_dir(None, &env).unwrap();
+        assert_eq!(cache, dir.join("xavier").join("cache"));
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(&ledger, b"recorded spend").unwrap();
+        fs::remove_dir_all(cache).unwrap();
+        assert_eq!(fs::read(ledger).unwrap(), b"recorded spend");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
