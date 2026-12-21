@@ -1089,7 +1089,10 @@ fn prints_help_and_version() {
         "stderr: {}",
         stderr(&version)
     );
-    assert_eq!(stdout(&version).trim(), "xavier 1.1.0");
+    assert_eq!(
+        stdout(&version).trim(),
+        concat!("xavier ", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
