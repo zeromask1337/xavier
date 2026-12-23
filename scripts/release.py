@@ -12,10 +12,15 @@ from urllib.request import urlopen
 from archives import sha256, verify, version
 
 REPO = "zeromask1337/xavier"
+STABLE_TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+
+
+def notes_path(tag):
+    return Path(f".github/releases/{tag}.md")
 
 
 def notes(tag, required=True):
-    path = Path(f".github/releases/{tag}.md")
+    path = notes_path(tag)
     if path.is_file() and not path.is_symlink():
         body = path.read_text(encoding="utf-8").strip()
         if re.search(r"^- .*\w", body, re.MULTILINE):
@@ -26,6 +31,28 @@ def notes(tag, required=True):
     return message
 
 
+def previous_stable_tag(current_tag):
+    raw = subprocess.check_output(["git", "tag", "--list", "v*"], text=True)
+    stable = [t for t in raw.splitlines() if t != current_tag and STABLE_TAG.fullmatch(t)]
+    if not stable:
+        return ""
+    return max(stable, key=lambda t: tuple(map(int, t[1:].split("."))))
+
+
+def resolve_notes(tag, commit):
+    path = notes_path(tag)
+    if path.exists() or path.is_symlink():
+        return notes(tag, required=True)
+    prev = previous_stable_tag(tag)
+    args = ["releases/generate-notes", "-f", f"tag_name={tag}", "-f", f"target_commitish={commit}"]
+    if prev:
+        args.extend(["-f", f"previous_tag_name={prev}"])
+    body = api(*args).get("body", "").strip()
+    if not body:
+        raise ValueError("Generated release notes were empty")
+    return body
+
+
 def plan():
     value = version()
     live = os.environ["LIVE"] == "true"
@@ -33,9 +60,14 @@ def plan():
         os.environ["GITHUB_REPOSITORY"] != REPO or os.environ["GITHUB_REF"] != "refs/heads/master"
     ):
         raise ValueError("Publish only from Xavier's master branch")
-    body = notes(f"v{value}", required=live)
+    tag = f"v{value}"
+    path = notes_path(tag)
+    if path.exists() or path.is_symlink():
+        body = notes(tag, required=True)
+    else:
+        body = f"Notes: auto-generated via GitHub (add `{path}` to override)."
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-        print(f"## v{value} at {os.environ['GITHUB_SHA']}\n\n{body}", file=summary)
+        print(f"## {tag} at {os.environ['GITHUB_SHA']}\n\n{body}", file=summary)
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"version={value}", file=output)
 
@@ -112,7 +144,7 @@ def check_release(release, tag, commit, body, assets, *, partial=False, draft=Tr
 def github(value, checksum, *, publish):
     tag = f"v{value}"
     commit = os.environ["GITHUB_SHA"]
-    body = notes(tag)
+    body = resolve_notes(tag, commit)
     assets = {path.name: path for path in verify(value)}
     exists = registered(value, checksum)
     tagged = check_tag(tag, commit)

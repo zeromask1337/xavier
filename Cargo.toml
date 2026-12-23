@@ -9,7 +9,7 @@ repository = "https://github.com/zeromask1337/xavier"
 readme = "README.md"
 keywords = ["twitter", "xai", "grok", "search", "cli"]
 categories = ["command-line-utilities", "web-programming::http-client"]
-exclude = [".github"]
+exclude = [".github", "scripts"]
 
 [lib]
 name = "xavier"

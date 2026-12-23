@@ -1,0 +1,38 @@
+class Xavier < Formula
+  desc "Agent-first CLI for searching X posts via xAI X Search"
+  homepage "https://github.com/zeromask1337/xavier"
+  version "${version}"
+  license any_of: ["MIT", "Apache-2.0"]
+
+  on_macos do
+    on_arm do
+      url "https://github.com/zeromask1337/xavier/releases/download/v${version}/xavier-${version}-aarch64-apple-darwin.tar.gz"
+      sha256 "${aarch64_apple_darwin}"
+    end
+
+    on_intel do
+      url "https://github.com/zeromask1337/xavier/releases/download/v${version}/xavier-${version}-x86_64-apple-darwin.tar.gz"
+      sha256 "${x86_64_apple_darwin}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/zeromask1337/xavier/releases/download/v${version}/xavier-${version}-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "${aarch64_unknown_linux_musl}"
+    end
+
+    on_intel do
+      url "https://github.com/zeromask1337/xavier/releases/download/v${version}/xavier-${version}-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "${x86_64_unknown_linux_musl}"
+    end
+  end
+
+  def install
+    bin.install "xavier"
+  end
+
+  test do
+    assert_equal "xavier #{version}", shell_output("#{bin}/xavier --version").strip
+  end
+end

@@ -11,7 +11,7 @@ Search X from your terminal or AI agent. Natural-language questions or X search 
 cargo install xavier-cli
 ```
 
-Requires Rust 1.88+ and `XAI_API_KEY`. With Doppler: `doppler run -- xavier "your query"`.
+Prebuilt binaries for macOS, Linux, and Windows are attached to [GitHub Releases](https://github.com/zeromask1337/xavier/releases). Requires Rust 1.88+ (to build from source) and `XAI_API_KEY`. With Doppler: `doppler run -- xavier "your query"`.
 
 ## Set up with your agent
 
