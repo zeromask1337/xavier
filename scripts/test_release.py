@@ -1,14 +1,18 @@
-"""Offline release checks. No credentials, uploads or tag writes."""
+"""Offline release and Homebrew checks. No credentials, uploads or tag writes."""
 
+import base64
 import io
 import json
 import os
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import archives
+import homebrew
 import release
 
 VERSION = "2.3.4"
@@ -38,7 +42,7 @@ class ReleaseTests(unittest.TestCase):
         return mock.start()
 
     def draft(self):
-        self.enter(patch("release.notes", return_value="- Notes"))
+        self.enter(patch("release.resolve_notes", return_value="- Notes"))
         paths = archives.verify(VERSION, collect=True)
         assets = [
             {"name": p.name, "state": "uploaded", "digest": "sha256:" + archives.sha256(p)}
@@ -55,11 +59,12 @@ class ReleaseTests(unittest.TestCase):
         }
 
     def test_non_stable_version(self):
-        self.run_command.return_value.stdout = (
-            b'{"packages":[{"name":"xavier-cli","version":"2.0.0-rc.1"}]}'
-        )
-        with self.assertRaisesRegex(ValueError, "stable"):
-            archives.version()
+        with patch(
+            "subprocess.check_output",
+            return_value=b'{"packages":[{"name":"xavier-cli","version":"2.0.0-rc.1"}]}',
+        ):
+            with self.assertRaisesRegex(ValueError, "stable"):
+                archives.version()
 
     def test_live_dispatch_requires_upstream_master(self):
         for repo, ref in (("fork/xavier", "refs/heads/master"), (release.REPO, "refs/tags/v2.3.4")):
@@ -70,15 +75,20 @@ class ReleaseTests(unittest.TestCase):
             ):
                 release.plan()
 
-    def test_notes_required_only_for_live_release(self):
-        with patch("release.Path", return_value=archives.DIST / "notes.md") as path:
+    def test_notes_validation_and_generated_fallback(self):
+        notes_file = archives.DIST / "notes.md"
+        with patch("release.notes_path", return_value=notes_file):
             self.assertIn("Add reviewed", release.notes(TAG, required=False))
+            self.api.return_value = {"body": "## What's Changed\n* Fix"}
+            with patch("release.previous_stable_tag", return_value="v1.0.0"):
+                self.assertEqual(release.resolve_notes(TAG, COMMIT), "## What's Changed\n* Fix")
+                self.assertIn("previous_tag_name=v1.0.0", self.api.call_args.args)
             for contents in ("", "# Heading\n- ..."):
-                path.return_value.write_text(contents)
+                notes_file.write_text(contents)
                 with self.assertRaisesRegex(ValueError, "reviewed"):
-                    release.notes(TAG)
-            path.return_value.write_text("- Improved help\n")
-            self.assertEqual(release.notes(TAG), "- Improved help")
+                    release.resolve_notes(TAG, COMMIT)
+            notes_file.write_text("- Improved help\n")
+            self.assertEqual(release.resolve_notes(TAG, COMMIT), "- Improved help")
 
     def test_corrupt_archive(self):
         next(archives.DIST.glob("*.zip")).write_bytes(b"bad")
@@ -191,3 +201,74 @@ class ReleaseTests(unittest.TestCase):
         release.github(VERSION, CHECKSUM, publish=True)
         self.run_command.assert_not_called()
         self.assertIn("draft=false", self.api.call_args_list[-2].args)
+
+
+class HomebrewTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dist = Path(tmp.name)
+        patcher = patch.object(archives, "DIST", self.dist)
+        self.addCleanup(patcher.stop)
+        patcher.start()
+        for target in archives.TARGETS:
+            path = self.dist / archives.filename(VERSION, target)
+            path.write_bytes(target.encode())
+            path.with_name(path.name + ".sha256").write_text(archives.sha256(path))
+        archives.verify(VERSION, collect=True)
+
+    def test_formula_renders_and_passes_ruby_syntax_check(self):
+        formula = homebrew.verified_formula(TAG, self.dist)
+        self.assertIn(f'version "{VERSION}"', formula)
+        for target in archives.TARGETS:
+            if "windows" not in target:
+                self.assertIn(archives.filename(VERSION, target), formula)
+        if shutil.which("ruby"):
+            proc = subprocess.run(["ruby", "-c"], input=formula, text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_formula_rejects_tampered_checksums(self):
+        (self.dist / "SHA256SUMS").write_text("bad\n")
+        with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+            homebrew.verified_formula(TAG, self.dist)
+
+    def test_tap_requires_token(self):
+        with self.assertRaisesRegex(ValueError, "HOMEBREW_TAP_TOKEN"):
+            homebrew.Tap("")
+
+    def test_tap_creates_initial_formula_pr(self):
+        formula = homebrew.verified_formula(TAG, self.dist)
+        tap = homebrew.Tap("secret")
+        with patch.object(
+            tap,
+            "api",
+            side_effect=[
+                {"object": {"sha": COMMIT}},
+                None,
+                [],
+                {},
+                {},
+                [],
+                {"html_url": "https://github.com/zeromask1337/homebrew-tap/pull/2"},
+            ],
+        ) as api:
+            url = tap.propose(TAG, formula)
+        self.assertEqual(url, "https://github.com/zeromask1337/homebrew-tap/pull/2")
+        put_call = api.call_args_list[4]
+        self.assertEqual(put_call.args[1], "PUT")
+        self.assertNotIn("sha", put_call.args[2])
+
+    def test_tap_refuses_downgrade(self):
+        formula = homebrew.verified_formula(TAG, self.dist)
+        newer = formula.replace(VERSION, "9.9.9")
+        tap = homebrew.Tap("secret")
+        with patch.object(
+            tap,
+            "api",
+            side_effect=[
+                {"object": {"sha": COMMIT}},
+                {"sha": "oldsha", "content": base64.b64encode(newer.encode()).decode()},
+            ],
+        ):
+            with self.assertRaisesRegex(ValueError, "newer tap version"):
+                tap.propose(TAG, formula)
