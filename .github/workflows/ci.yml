@@ -21,7 +21,7 @@ env:
 jobs:
   check:
     name: fmt, clippy, test
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2604
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,17 +50,20 @@ jobs:
         run: cargo build --release --locked
 
   compatibility:
-    name: Test ${{ matrix.os }} with Rust ${{ matrix.rust }}
-    runs-on: ${{ matrix.os }}
+    name: Test ${{ matrix.platform }} with Rust ${{ matrix.rust }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - platform: ubuntu
+            runner: blacksmith-2vcpu-ubuntu-2604
             rust: '1.88.0'
-          - os: macos-latest
+          - platform: macos
+            runner: blacksmith-6vcpu-macos-latest
             rust: stable
-          - os: windows-latest
+          - platform: windows
+            runner: blacksmith-2vcpu-windows-2025
             rust: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

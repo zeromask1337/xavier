@@ -11,7 +11,7 @@ Search X from your terminal or AI agent. Natural-language questions or X search 
 cargo install xavier-cli
 ```
 
-Prebuilt binaries for macOS, Linux, and Windows are attached to [GitHub Releases](https://github.com/zeromask1337/xavier/releases). Requires Rust 1.88+ (to build from source) and `XAI_API_KEY`. With Doppler: `doppler run -- xavier "your query"`.
+Prebuilt binaries for macOS, Linux, and Windows are attached to [GitHub Releases](https://github.com/zeromask-labs/xavier/releases). Requires Rust 1.88+ (to build from source) and `XAI_API_KEY`. With Doppler: `doppler run -- xavier "your query"`.
 
 ## Set up with your agent
 
@@ -80,7 +80,7 @@ Identical requests reuse the cached result; `--replay` renders saved responses w
 - `xavier --help` — commands, flags, defaults, and examples.
 - `xavier capabilities --json` — machine-readable flags, limits, formats, exit codes, and error catalog.
 - `xavier schema output` — JSON Schema for the `--json` result object.
-- [Feature docs](docs/features/) · [crates.io](https://crates.io/crates/xavier-cli) · [docs.rs](https://docs.rs/xavier-cli) · [Issues](https://github.com/zeromask1337/xavier/issues)
+- [Feature docs](docs/features/) · [crates.io](https://crates.io/crates/xavier-cli) · [docs.rs](https://docs.rs/xavier-cli) · [Issues](https://github.com/zeromask-labs/xavier/issues)
 
 ## Safety
 

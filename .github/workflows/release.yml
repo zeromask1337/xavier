@@ -39,7 +39,7 @@ jobs:
 
   crate:
     name: Rehearse crates.io
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2604
     outputs:
       version: ${{ steps.plan.outputs.version }}
       toolchain: ${{ steps.plan.outputs.toolchain }}
@@ -76,15 +76,16 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: blacksmith-6vcpu-macos-latest
+          # Blacksmith macOS runners are Apple Silicon only; Intel macOS stays GitHub-hosted.
           - target: x86_64-apple-darwin
             os: macos-15-intel
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
+            os: blacksmith-2vcpu-ubuntu-2404-arm
           - target: x86_64-unknown-linux-musl
-            os: ubuntu-24.04
+            os: blacksmith-2vcpu-ubuntu-2404
           - target: x86_64-pc-windows-msvc
-            os: windows-latest
+            os: blacksmith-2vcpu-windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -116,7 +117,7 @@ jobs:
   verify:
     name: Verify all five archives
     needs: [crate, build]
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2604
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -145,8 +146,8 @@ jobs:
     needs: [checks, crate, build, verify]
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.dry_run == false &&
-      github.repository == 'zeromask1337/xavier' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
+      github.repository == 'zeromask-labs/xavier' && github.ref == 'refs/heads/master'
+    runs-on: blacksmith-2vcpu-ubuntu-2604
     environment: release
     permissions:
       contents: write

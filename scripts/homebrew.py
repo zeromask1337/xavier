@@ -110,7 +110,7 @@ class Tap:
                 "base": "master",
                 "body": (
                     f"Verified archives against SHA256SUMS for "
-                    f"https://github.com/zeromask1337/xavier/releases/tag/{tag}."
+                    f"https://github.com/zeromask-labs/xavier/releases/tag/{tag}."
                 ),
             },
         )
