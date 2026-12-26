@@ -19,8 +19,8 @@ permissions:
 
 jobs:
   propose:
-    if: github.repository == 'zeromask1337/xavier' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
+    if: github.repository == 'zeromask-labs/xavier' && github.ref == 'refs/heads/master'
+    runs-on: blacksmith-2vcpu-ubuntu-2604
     environment: homebrew
     env:
       TAG: ${{ inputs.tag }}

@@ -9,7 +9,7 @@ does not trigger releases.
 1. **crates.io Trusted Publishing (OIDC):** In `xavier-cli` settings on
    [crates.io](https://crates.io/crates/xavier-cli/settings), add a GitHub
    Trusted Publisher:
-   - **Repository owner:** `zeromask1337`
+   - **Repository owner:** `zeromask-labs`
    - **Repository name:** `xavier`
    - **Workflow filename:** `release.yml`
    - **Environment name:** `release` (master-only)

@@ -11,7 +11,7 @@ from urllib.request import urlopen
 
 from archives import sha256, verify, version
 
-REPO = "zeromask1337/xavier"
+REPO = "zeromask-labs/xavier"
 STABLE_TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 
 
